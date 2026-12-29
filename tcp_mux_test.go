@@ -140,6 +140,60 @@ func TestTCPMux_FirstPacketTimeout(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
+// Clients that send the DTLS ClientHello inside the first STUN binding request
+// open the connection with a packet of around 1000 bytes.
+func TestTCPMux_LargeFirstPacket(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	require.NoError(t, err, "error starting listener")
+	defer func() {
+		_ = listener.Close()
+	}()
+
+	tcpMux := NewTCPMuxDefault(TCPMuxParams{
+		Listener:       listener,
+		Logger:         logging.NewDefaultLoggerFactory().NewLogger("ice"),
+		ReadBufferSize: 20,
+	})
+	defer func() {
+		_ = tcpMux.Close()
+	}()
+
+	conn, err := net.Dial("tcp", listener.Addr().String()) // nolint: noctx
+	require.NoError(t, err, "error dialing test TCP connection")
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	msg := stun.New()
+	msg.Type = stun.MessageType{Method: stun.MethodBinding, Class: stun.ClassRequest}
+	msg.Add(stun.AttrUsername, []byte("myufrag:otherufrag"))
+	msg.Add(stun.AttrDtlsInStun, make([]byte, 900))
+	msg.Encode()
+
+	_, err = writeStreamingPacket(conn, msg.Raw)
+	require.NoError(t, err, "error writing TCP STUN packet")
+
+	listenerAddr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+
+	pktConn, err := tcpMux.GetConnByUfrag("myufrag", false, listenerAddr.IP)
+	require.NoError(t, err, "error retrieving muxed connection for ufrag")
+	defer func() {
+		_ = pktConn.Close()
+	}()
+
+	// Without this the read blocks forever if the mux drops the connection.
+	timer := time.AfterFunc(5*time.Second, func() { _ = pktConn.Close() })
+	defer timer.Stop()
+
+	recv := make([]byte, receiveMTU)
+	n, _, err := pktConn.ReadFrom(recv)
+	require.NoError(t, err, "first packet was not delivered")
+	require.Equal(t, msg.Raw, recv[:n], "received bytes mismatch")
+}
+
 func TestTCPMux_NoLeakForConnectionFromStun(t *testing.T) {
 	defer test.CheckRoutines(t)()
 
